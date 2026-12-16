@@ -43,10 +43,10 @@ from signclip import SignCLIP, format_prompt
 model = SignCLIP.from_pretrained("models/signclip-asl")  # CUDA if available
 
 poses = [Pose.read(p.read_bytes()) for p in sorted(Path("poses").glob("*.pose"))]
-pose_emb = model.embed_poses(poses, batch_size=32)            # (n, 768) float32
+pose_emb = model.embed_poses(poses, batch_size=32)  # (n, 768) float32
 text_emb = model.embed_texts([format_prompt("house"), format_prompt("police")])  # "<en> <ase> house"
 
-scores = pose_emb @ text_emb.T                                # what upstream reports
+scores = pose_emb @ text_emb.T  # what upstream reports
 cosine = SignCLIP.normalize(pose_emb) @ SignCLIP.normalize(text_emb).T
 
 # Long videos: sliding windows, each up to 256 frames
