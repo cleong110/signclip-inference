@@ -77,17 +77,17 @@ class PoseEncoder(nn.Module):
     def forward(self, features: torch.Tensor, frame_mask: torch.Tensor) -> torch.Tensor:
         """Embed ``features`` (B, T, D) where ``frame_mask`` (B, T) marks real frames.
 
-        ``T`` may be anything up to ``max_frames``; the sequence is padded to ``max_frames``
-        slots here, so results do not depend on how the caller padded the batch.
+        ``T`` may be anything up to ``max_frames``. Upstream always pads the sequence to
+        ``max_frames`` slots, so [SEP] sits at position ``max_frames + 1``. Padding is
+        masked out of attention and pooling, so it changes nothing but the cost: here the
+        sequence is only as long as the batch's longest pose, and [SEP] gets its upstream
+        position through ``position_ids``. Results match full padding to float precision,
+        and short windows embed many times faster.
         """
         batch, frames, _ = features.shape
         if frames > self.max_frames:
             raise ValueError(f"Got {frames} frames; this model accepts at most {self.max_frames}.")
         frame_mask = frame_mask.to(torch.bool)
-        pad = self.max_frames - frames
-        if pad:
-            features = nn.functional.pad(features, (0, 0, 0, pad))
-            frame_mask = nn.functional.pad(frame_mask, (0, pad), value=False)
 
         tokens = self.videomlp(features)
         special = self.bert.embeddings.word_embeddings.weight
@@ -95,6 +95,12 @@ class PoseEncoder(nn.Module):
         sep = special[POSE_SEP_INDEX].expand(batch, 1, -1)
         inputs = torch.cat([cls, tokens, sep], dim=1)
 
+        positions = torch.cat(
+            [
+                torch.arange(frames + 1, device=inputs.device),
+                torch.tensor([self.max_frames + 1], device=inputs.device),
+            ]
+        ).expand(batch, -1)
         ones = frame_mask.new_ones((batch, 1))
         attention_mask = torch.cat([ones, frame_mask, ones], dim=1)
         token_type_ids = torch.zeros(attention_mask.shape, dtype=torch.long, device=inputs.device)
@@ -102,6 +108,7 @@ class PoseEncoder(nn.Module):
             inputs_embeds=inputs,
             attention_mask=attention_mask.long(),
             token_type_ids=token_type_ids,
+            position_ids=positions,
         ).last_hidden_state
 
         pool_mask = torch.cat([~ones, frame_mask, ones], dim=1)  # [CLS] excluded, [SEP] included
