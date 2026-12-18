@@ -1,0 +1,243 @@
+"""Search long videos for a sign: a sliding-window index over poses, queried by embedding.
+
+The index embeds every video in overlapping windows with :meth:`SignCLIP.embed_windows`
+and keeps the window embeddings L2-normalized, so a search scores windows by cosine
+similarity. Neighbouring windows score alike, so :meth:`WindowIndex.search` keeps only the
+best window within ``min_gap_sec`` of any better hit in the same video (non-maximum
+suppression) and returns one hit per sign occurrence instead of a run of near-duplicates.
+
+Example:
+    >>> index = WindowIndex.build(model, {"video-a": pose_a, "video-b": pose_b})
+    >>> query = model.embed_features([index_clip])[0]
+    >>> hits = index.search(query, k=10)
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import numpy.typing as npt
+from pose_format import Pose
+
+from .api import SignCLIP
+from .preprocessing import pose_to_features
+
+__all__ = ["DEFAULT_STRIDE_SEC", "DEFAULT_WINDOW_SEC", "Hit", "Span", "WindowIndex", "centered_clip"]
+
+FloatArray = npt.NDArray[np.float32]
+
+DEFAULT_WINDOW_SEC = 0.65
+"""Window length. SignCLIP was trained on isolated signs, mostly well under a second long."""
+DEFAULT_STRIDE_SEC = 0.1
+
+
+@dataclass(frozen=True)
+class Span:
+    """A time span in one video, in seconds."""
+
+    video_id: str
+    start_sec: float
+    end_sec: float
+
+    def overlaps(self, video_id: str, start_sec: float, end_sec: float) -> bool:
+        return self.video_id == video_id and start_sec < self.end_sec and self.start_sec < end_sec
+
+
+@dataclass(frozen=True)
+class Hit:
+    """One search result: a window, its cosine similarity to the query, and its rank (0 = best)."""
+
+    rank: int
+    video_id: str
+    start_sec: float
+    end_sec: float
+    score: float
+
+    @property
+    def midpoint_sec(self) -> float:
+        return (self.start_sec + self.end_sec) / 2
+
+
+def seconds_to_frames(seconds: float, fps: float) -> int:
+    """Whole frames in ``seconds`` at ``fps``, at least 1."""
+    return max(1, round(seconds * fps))
+
+
+def centered_clip(features: npt.ArrayLike, fps: float, midpoint_sec: float, window_sec: float) -> FloatArray:
+    """The ``window_sec`` of ``features`` centred on ``midpoint_sec``, shifted inside the video at its ends.
+
+    Query clips cut this way have the same length as the index windows, which keeps query
+    and index embeddings comparable.
+    """
+    arr = np.asarray(features, dtype=np.float32)
+    total = arr.shape[0]
+    length = min(seconds_to_frames(window_sec, fps), total)
+    start = round(midpoint_sec * fps) - length // 2
+    start = min(max(start, 0), total - length)
+    return arr[start : start + length]
+
+
+@dataclass
+class WindowIndex:
+    """Normalized window embeddings of a set of videos, with each window's video and time span."""
+
+    embeddings: FloatArray  # (n_windows, dim), L2-normalized
+    video_ids: npt.NDArray[np.str_]  # (n_windows,)
+    starts_sec: npt.NDArray[np.float64]  # (n_windows,)
+    ends_sec: npt.NDArray[np.float64]  # (n_windows,)
+    window_sec: float
+    stride_sec: float
+
+    def __post_init__(self) -> None:
+        n = self.embeddings.shape[0]
+        if not (len(self.video_ids) == len(self.starts_sec) == len(self.ends_sec) == n):
+            raise ValueError("embeddings, video_ids, starts_sec and ends_sec must have the same length.")
+
+    def __len__(self) -> int:
+        return int(self.embeddings.shape[0])
+
+    @classmethod
+    def build(
+        cls,
+        model: SignCLIP,
+        poses: Mapping[str, Pose] | Iterable[tuple[str, Pose]],
+        *,
+        window_sec: float = DEFAULT_WINDOW_SEC,
+        stride_sec: float = DEFAULT_STRIDE_SEC,
+        batch_size: int = 64,
+    ) -> WindowIndex:
+        """Embed each video's pose in windows of ``window_sec``, starting every ``stride_sec``.
+
+        Window and stride are converted to frames at each pose's own frame rate.
+        """
+        items = poses.items() if isinstance(poses, Mapping) else poses
+        parts = [
+            cls.from_features(
+                model,
+                video_id,
+                pose_to_features(pose),
+                float(pose.body.fps),
+                window_sec=window_sec,
+                stride_sec=stride_sec,
+                batch_size=batch_size,
+            )
+            for video_id, pose in items
+        ]
+        return cls.concatenate(parts)
+
+    @classmethod
+    def from_features(
+        cls,
+        model: SignCLIP,
+        video_id: str,
+        features: npt.ArrayLike,
+        fps: float,
+        *,
+        window_sec: float = DEFAULT_WINDOW_SEC,
+        stride_sec: float = DEFAULT_STRIDE_SEC,
+        batch_size: int = 64,
+    ) -> WindowIndex:
+        """Index one video from preprocessed ``(frames, features)`` (see :func:`pose_to_features`)."""
+        if fps <= 0:
+            raise ValueError(f"fps must be positive, got {fps}.")
+        emb, spans = model.embed_windows(
+            features,
+            window_frames=seconds_to_frames(window_sec, fps),
+            stride=seconds_to_frames(stride_sec, fps),
+            batch_size=batch_size,
+        )
+        return cls(
+            embeddings=SignCLIP.normalize(emb),
+            video_ids=np.full(len(spans), video_id),
+            starts_sec=spans[:, 0] / fps,
+            ends_sec=spans[:, 1] / fps,
+            window_sec=window_sec,
+            stride_sec=stride_sec,
+        )
+
+    @classmethod
+    def concatenate(cls, parts: Sequence[WindowIndex]) -> WindowIndex:
+        if not parts:
+            raise ValueError("Nothing to concatenate.")
+        settings = {(p.window_sec, p.stride_sec) for p in parts}
+        if len(settings) > 1:
+            raise ValueError(f"Indexes were built with different window/stride settings: {sorted(settings)}.")
+        return cls(
+            embeddings=np.concatenate([p.embeddings for p in parts]),
+            video_ids=np.concatenate([p.video_ids for p in parts]),
+            starts_sec=np.concatenate([p.starts_sec for p in parts]),
+            ends_sec=np.concatenate([p.ends_sec for p in parts]),
+            window_sec=parts[0].window_sec,
+            stride_sec=parts[0].stride_sec,
+        )
+
+    # ------------------------------------------------------------------ search
+
+    def scores(self, query: npt.ArrayLike) -> FloatArray:
+        """Cosine similarity of every window to one query embedding."""
+        q = SignCLIP.normalize(np.asarray(query, dtype=np.float32).reshape(1, -1))[0]
+        scores: FloatArray = self.embeddings @ q
+        return scores
+
+    def search(
+        self,
+        query: npt.ArrayLike,
+        *,
+        k: int = 10,
+        min_gap_sec: float | None = None,
+        exclude: Sequence[Span] = (),
+    ) -> list[Hit]:
+        """The ``k`` best windows, at most one within ``min_gap_sec`` (default: one window length) per video.
+
+        Windows overlapping any ``exclude`` span are skipped, e.g. the query's own location
+        when the query was cut from an indexed video.
+        """
+        if k < 1:
+            raise ValueError(f"k must be positive, got {k}.")
+        gap = self.window_sec if min_gap_sec is None else min_gap_sec
+        scores = self.scores(query)
+        mids = (self.starts_sec + self.ends_sec) / 2
+        kept: dict[str, list[float]] = {}
+        hits: list[Hit] = []
+        for i in np.argsort(-scores, kind="stable"):
+            video = str(self.video_ids[i])
+            start, end = float(self.starts_sec[i]), float(self.ends_sec[i])
+            if any(span.overlaps(video, start, end) for span in exclude):
+                continue
+            taken = kept.setdefault(video, [])
+            if any(abs(mids[i] - m) < gap for m in taken):
+                continue
+            taken.append(float(mids[i]))
+            hits.append(Hit(len(hits), video, start, end, float(scores[i])))
+            if len(hits) == k:
+                break
+        return hits
+
+    # ------------------------------------------------------------------ storage
+
+    def save(self, path: str | Path) -> None:
+        """Write the index to one ``.npz`` file."""
+        np.savez(
+            path,
+            embeddings=self.embeddings,
+            video_ids=self.video_ids,
+            starts_sec=self.starts_sec,
+            ends_sec=self.ends_sec,
+            settings=np.array([self.window_sec, self.stride_sec]),
+        )
+
+    @classmethod
+    def load(cls, path: str | Path) -> WindowIndex:
+        with np.load(path, allow_pickle=False) as data:
+            window_sec, stride_sec = (float(x) for x in data["settings"])
+            return cls(
+                embeddings=data["embeddings"].astype(np.float32),
+                video_ids=data["video_ids"],
+                starts_sec=data["starts_sec"],
+                ends_sec=data["ends_sec"],
+                window_sec=window_sec,
+                stride_sec=stride_sec,
+            )

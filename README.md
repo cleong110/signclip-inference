@@ -55,6 +55,20 @@ window_emb, spans = model.embed_windows(poses[0], window_frames=64, stride=16)
 
 Poses must be MediaPipe Holistic (`POSE_LANDMARKS`, `FACE_LANDMARKS`, both hands), as made by `video_to_pose --format mediapipe`. Preprocessing follows upstream `demo_sign.py`: 128 face-contour points, shoulder normalization, legs zeroed, 609 features per frame. Embeddings are not L2-normalized.
 
+### Search long videos for a sign
+
+`signclip.search.WindowIndex` embeds videos in overlapping windows (L2-normalized) and returns the best windows for a query embedding, one hit per window length in each video:
+
+```python
+from signclip.search import Span, WindowIndex
+
+index = WindowIndex.build(model, {"video-a": pose_a, "video-b": pose_b}, window_sec=0.65, stride_sec=0.1)
+index.save("index.npz")
+hits = index.search(query_embedding, k=10, exclude=[Span("video-a", 12.0, 12.5)])  # skip the query's own spot
+```
+
+`examples/osb_sign_search.py` runs this over Open Sign Bibles ASL videos for the sign-search benchmark in `sign-bibles-dataset` (`tasks/sign2video/sign_search`).
+
 From the shell:
 
 ```bash
@@ -66,6 +80,7 @@ signclip embed-texts models/signclip-asl house police --signed ase -o text_emb.n
 
 - **Batches are masked correctly.** Upstream `demo_sign.embed_pose` zero-pads a batch to its longest pose but does not mask the padding, so shorter poses get different embeddings in a batch than alone (up to 2.2 to 3.0 absolute difference on `house.pose` slices). Here padding is masked and batch results equal single results.
 - **Long poses are an explicit choice.** Upstream asserts on poses over 256 frames (or truncates in some scripts). Here `long_poses="error"` (default) or `"truncate"`, or use `embed_windows`.
+- **Short poses cost less.** Upstream pads every pose to 256 frames. Padding is masked, so here the sequence is only as long as the batch's longest pose and [SEP] keeps its upstream position (257) via `position_ids`. The golden tests still pass. On 4 CPU cores, 16-frame windows embed about 14 times faster (107 vs 7.5 windows/s).
 - **No silent position-embedding interpolation.** Upstream's embeddings module rebuilds its position table in place for sequences over 512 tokens; this package never does.
 - **Smaller weights.** The pose tower keeps only the [CLS] and [SEP] rows of BERT's word embeddings (the only ones it uses), and the unused BERT poolers are dropped.
 

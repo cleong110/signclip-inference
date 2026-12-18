@@ -1,0 +1,80 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from signclip import SignCLIP
+from signclip.search import Span, WindowIndex, centered_clip
+
+
+def toy_index(scores_by_video: dict[str, list[float]], stride: float = 0.1, window: float = 0.3) -> WindowIndex:
+    """An index whose windows have the given cosine similarity to the query [1, 0]."""
+    emb, vids, starts = [], [], []
+    for video, scores in scores_by_video.items():
+        for i, s in enumerate(scores):
+            emb.append([s, np.sqrt(max(0.0, 1 - s * s))])
+            vids.append(video)
+            starts.append(i * stride)
+    start_arr = np.array(starts)
+    return WindowIndex(
+        embeddings=np.array(emb, dtype=np.float32),
+        video_ids=np.array(vids),
+        starts_sec=start_arr,
+        ends_sec=start_arr + window,
+        window_sec=window,
+        stride_sec=stride,
+    )
+
+
+QUERY = np.array([2.0, 0.0], dtype=np.float32)  # not unit length: search normalizes it
+
+
+def test_search_suppresses_neighbouring_windows() -> None:
+    index = toy_index({"a": [0.1, 0.8, 0.9, 0.85, 0.1, 0.1, 0.7], "b": [0.95, 0.2]})
+    hits = index.search(QUERY, k=3)
+    assert [(h.video_id, round(h.start_sec, 1)) for h in hits] == [("b", 0.0), ("a", 0.2), ("a", 0.6)]
+    assert [h.rank for h in hits] == [0, 1, 2]
+    assert hits[0].score == pytest.approx(0.95, abs=1e-6)
+
+
+def test_search_excludes_spans_and_respects_gap() -> None:
+    index = toy_index({"a": [0.9, 0.1, 0.1, 0.8, 0.1, 0.7]})
+    hits = index.search(QUERY, k=5, exclude=[Span("a", 0.0, 0.05)])
+    # Window 0.0 overlaps the excluded span; 0.3 wins and suppresses every window within 0.3 s.
+    assert [round(h.start_sec, 1) for h in hits] == [0.3]
+    no_gap = index.search(QUERY, k=6, min_gap_sec=0.0)
+    assert len(no_gap) == 6
+
+
+def test_save_load_round_trip(tmp_path: Path) -> None:
+    index = toy_index({"a": [0.1, 0.5], "b": [0.3]})
+    index.save(tmp_path / "i.npz")
+    loaded = WindowIndex.load(tmp_path / "i.npz")
+    np.testing.assert_array_equal(loaded.embeddings, index.embeddings)
+    assert loaded.video_ids.tolist() == ["a", "a", "b"]
+    assert (loaded.window_sec, loaded.stride_sec) == (0.3, 0.1)
+
+
+def test_concatenate_rejects_mixed_settings() -> None:
+    with pytest.raises(ValueError, match="different window"):
+        WindowIndex.concatenate([toy_index({"a": [0.1]}), toy_index({"b": [0.1]}, window=0.5)])
+
+
+def test_centered_clip_stays_inside() -> None:
+    feats = np.arange(100, dtype=np.float32).reshape(100, 1)
+    assert centered_clip(feats, fps=10, midpoint_sec=5.0, window_sec=1.0)[:, 0].tolist() == list(range(45, 55))
+    assert centered_clip(feats, fps=10, midpoint_sec=0.0, window_sec=1.0)[0, 0] == 0
+    assert centered_clip(feats, fps=10, midpoint_sec=9.99, window_sec=1.0)[-1, 0] == 99
+    assert len(centered_clip(feats[:4], fps=10, midpoint_sec=0.2, window_sec=1.0)) == 4
+
+
+def test_from_features_uses_frame_rate(tiny_model: SignCLIP) -> None:
+    feats = np.random.default_rng(0).normal(size=(40, 609)).astype(np.float32)
+    index = WindowIndex.from_features(tiny_model, "v", feats, fps=10.0, window_sec=1.0, stride_sec=0.5)
+    assert index.starts_sec.tolist() == [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
+    assert index.ends_sec[-1] == pytest.approx(4.0)
+    np.testing.assert_allclose(np.linalg.norm(index.embeddings, axis=1), 1.0, rtol=1e-5)
+    hits = index.search(index.embeddings[3], k=1)
+    assert hits[0].start_sec == pytest.approx(1.5)
