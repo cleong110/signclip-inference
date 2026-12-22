@@ -37,7 +37,7 @@ pip install "git+https://github.com/cleong110/signclip-inference"
 from pose_format import Pose
 from signclip import SignCLIP, format_prompt
 
-model = SignCLIP.from_pretrained("<namespace>/signclip-multilingual")
+model = SignCLIP.from_pretrained("cdleong/signclip-multilingual")
 pose = Pose.read(open("sign.pose", "rb").read())  # MediaPipe Holistic, e.g. from `video_to_pose --format mediapipe`
 pose_emb = model.embed_poses([pose])
 text_emb = model.embed_texts([format_prompt("house")])
