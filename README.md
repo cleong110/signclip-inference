@@ -7,7 +7,7 @@ Lightweight inference for [SignCLIP](https://aclanthology.org/2024.emnlp-main.51
 - Matches the original code to within 3e-6 on reference embeddings (see [Verification](#verification)).
 - Batching is exact: a pose embeds the same alone or in a batch (see [Differences from upstream](#differences-from-upstream)).
 
-> **Status:** private, early. The SignCLIP weights belong to Zifan Jiang and have no stated license, so converted weights are not published here.
+> **Status:** private, early. Zifan Jiang has agreed to the converted weights being shared under MIT, provided the authors and the original paper are credited. Draft Hugging Face model cards are in [`model_cards/`](model_cards); nothing is published yet.
 
 ## Install
 
@@ -49,9 +49,11 @@ text_emb = model.embed_texts([format_prompt("house"), format_prompt("police")]) 
 scores = pose_emb @ text_emb.T  # what upstream reports
 cosine = SignCLIP.normalize(pose_emb) @ SignCLIP.normalize(text_emb).T
 
-# Long videos: sliding windows, each up to 256 frames
-window_emb, spans = model.embed_windows(poses[0], window_frames=64, stride=16)
+# Long videos: sliding windows, each up to 256 frames, each normalized on its own
+window_emb, spans = model.embed_windows(poses[0], window_frames=16, stride=4)
 ```
+
+`embed_windows` normalizes each window by its own shoulders by default (`normalization="window"`), as every training clip was. `normalization="video"` normalizes the whole video once and is faster, but then each window depends on where the signer stands on average over the whole video.
 
 Poses must be MediaPipe Holistic (`POSE_LANDMARKS`, `FACE_LANDMARKS`, both hands), as made by `video_to_pose --format mediapipe`. Preprocessing follows upstream `demo_sign.py`: 128 face-contour points, shoulder normalization, legs zeroed, 609 features per frame. Embeddings are not L2-normalized.
 
@@ -92,6 +94,22 @@ uv pip install -e . --group dev
 uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest
 ```
 
-## Credits
+## Credits and citation
 
-SignCLIP and its weights are by [Zifan Jiang](https://github.com/J22Melody) and colleagues at the University of Zurich; cite their paper if you use them. The model code is ported from [J22Melody/fairseq `examples/MMPT`](https://github.com/J22Melody/fairseq/tree/main/examples/MMPT), itself based on Facebook's VideoCLIP (MIT). `tests/data/house.pose` comes from that repository.
+SignCLIP and its weights are by Zifan Jiang, Gerard Sant, Amit Moryossef, Mathias Müller, Rico Sennrich and Sarah Ebling (University of Zurich). If you use this package or the converted weights, credit them and cite their paper:
+
+```bibtex
+@inproceedings{jiang-etal-2024-signclip,
+    title = "{S}ign{CLIP}: Connecting Text and Sign Language by Contrastive Learning",
+    author = "Jiang, Zifan  and Sant, Gerard  and Moryossef, Amit  and M{\"u}ller, Mathias  and Sennrich, Rico  and Ebling, Sarah",
+    booktitle = "Proceedings of the 2024 Conference on Empirical Methods in Natural Language Processing",
+    year = "2024",
+    address = "Miami, Florida, USA",
+    publisher = "Association for Computational Linguistics",
+    url = "https://aclanthology.org/2024.emnlp-main.518/",
+    doi = "10.18653/v1/2024.emnlp-main.518",
+    pages = "9171--9193",
+}
+```
+
+The model code is ported from [J22Melody/fairseq `examples/MMPT`](https://github.com/J22Melody/fairseq/tree/main/examples/MMPT), itself based on Facebook's VideoCLIP (MIT). `tests/data/house.pose` comes from that repository.
