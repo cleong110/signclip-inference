@@ -7,7 +7,7 @@ Lightweight inference for [SignCLIP](https://aclanthology.org/2024.emnlp-main.51
 - Matches the original code to within 3e-6 on reference embeddings (see [Verification](#verification)).
 - Batching is exact: a pose embeds the same alone or in a batch (see [Differences from upstream](#differences-from-upstream)).
 
-> **Status:** private, early. Zifan Jiang has agreed to the converted weights being shared under MIT, provided the authors and the original paper are credited. Draft Hugging Face model cards are in [`model_cards/`](model_cards); nothing is published yet.
+> **Status:** early (0.1.0). Zifan Jiang has agreed to the converted weights being shared under MIT, provided the authors and the original paper are credited. Converted weights: [cdleong/signclip-asl](https://huggingface.co/cdleong/signclip-asl) and [cdleong/signclip-multilingual](https://huggingface.co/cdleong/signclip-multilingual); their model cards are in [`model_cards/`](model_cards).
 
 ## Install
 
@@ -40,7 +40,7 @@ from pathlib import Path
 from pose_format import Pose
 from signclip import SignCLIP, format_prompt
 
-model = SignCLIP.from_pretrained("models/signclip-asl")  # CUDA if available
+model = SignCLIP.from_pretrained("cdleong/signclip-asl")  # or a local converted dir; CUDA if available
 
 poses = [Pose.read(p.read_bytes()) for p in sorted(Path("poses").glob("*.pose"))]
 pose_emb = model.embed_poses(poses, batch_size=32)  # (n, 768) float32
