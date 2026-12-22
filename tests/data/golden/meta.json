@@ -1,0 +1,38 @@
+{
+  "pose_file": "house.pose",
+  "frames": 73,
+  "slices": {
+    "full": [
+      0,
+      73
+    ],
+    "first40": [
+      0,
+      40
+    ],
+    "mid": [
+      10,
+      70
+    ],
+    "tail": [
+      48,
+      73
+    ],
+    "one": [
+      5,
+      6
+    ]
+  },
+  "texts": [
+    "",
+    "random text",
+    "house",
+    "<en> <ase> house",
+    "<en> <gsg> house",
+    "<en> <ase> police",
+    "<en> <ase> how are you?",
+    "<de> <sgg> Haus",
+    "<en> <ase> In the beginning God created the heavens and the earth. Now the earth was formless and empty, darkness was over the surface of the deep, and the Spirit of God was hovering over the waters.",
+    "<zh> <csl> \u623f\u5b50"
+  ]
+}

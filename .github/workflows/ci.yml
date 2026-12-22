@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv venv
+      - run: uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: uv pip install -e . "ruff>=0.6" "mypy>=1.11"
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync mypy
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.10"
+            resolution: lowest-direct
+            torch: "torch==2.5.0"
+          - python-version: "3.13"
+            resolution: highest
+            torch: "torch"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: uv venv
+      # CPU wheels: the default PyPI torch pulls in several GB of CUDA libraries.
+      - run: uv pip install "${{ matrix.torch }}" "numpy>=1.26" --index-url https://download.pytorch.org/whl/cpu
+      - run: uv pip install --resolution ${{ matrix.resolution }} -e . "pytest>=8"
+      # Golden tests (tests/test_golden.py) skip here: they need the converted models.
+      - run: uv run --no-sync pytest -q
