@@ -57,7 +57,7 @@ The converted model reproduces embeddings from the original upstream code (J22Me
 ## Limitations
 
 - Input must be MediaPipe Holistic poses. Other pose estimators (OpenPose, DWPose) are not supported.
-- At most 256 frames per input. Longer videos need windows (`embed_windows`) or truncation.
+- Trained on inputs of at most 256 frames, which is the default limit. Longer videos need windows (`embed_windows`) or truncation. The limit can be raised (`max_pose_frames` in `config.json`, up to 510 here, as with `max_video_len` upstream), but Zifan Jiang notes that longer inputs are out of distribution and untested.
 - Trained on isolated signs: embeddings of continuous signing are out of distribution, and results there should be checked.
 - Pose data identifies signers to some extent (body proportions, movement style); handle pose files with the same care as video.
 
@@ -85,4 +85,4 @@ The converted model reproduces embeddings from the original upstream code (J22Me
 
 ## Credits
 
-Model, training and original code: Zifan Jiang and co-authors, University of Zurich. The model code builds on Facebook AI's VideoCLIP (fairseq, MIT). Conversion and the `signclip-inference` package: Colin Leong.
+Model, training and original code: Zifan Jiang and co-authors, University of Zurich. The model code builds on Facebook AI's VideoCLIP (fairseq, MIT). Conversion and the `signclip-inference` package: Claude Opus 5.5 (Anthropic), with Colin Leong.
