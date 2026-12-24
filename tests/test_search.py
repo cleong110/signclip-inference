@@ -4,9 +4,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from pose_format import Pose
 
 from signclip import SignCLIP
-from signclip.search import Span, WindowIndex, centered_clip
+from signclip.search import Span, WindowIndex, centered_clip, centered_pose_clip
+
+HOUSE = Path(__file__).parent / "data" / "house.pose"
 
 
 def toy_index(scores_by_video: dict[str, list[float]], stride: float = 0.1, window: float = 0.3) -> WindowIndex:
@@ -87,7 +90,7 @@ def test_concatenate_rejects_mixed_norms() -> None:
 
 
 def test_concatenate_rejects_mixed_settings() -> None:
-    with pytest.raises(ValueError, match="different window"):
+    with pytest.raises(ValueError, match="different window/stride"):
         WindowIndex.concatenate([toy_index({"a": [0.1]}), toy_index({"b": [0.1]}, window=0.5)])
 
 
@@ -107,3 +110,23 @@ def test_from_features_uses_frame_rate(tiny_model: SignCLIP) -> None:
     np.testing.assert_allclose(np.linalg.norm(index.embeddings, axis=1), 1.0, rtol=1e-5)
     hits = index.search(index.embeddings[3], k=1)
     assert hits[0].start_sec == pytest.approx(1.5)
+
+
+def test_build_normalizes_each_window_on_its_own(tiny_model: SignCLIP, tmp_path: Path) -> None:
+    pose = Pose.read(HOUSE.read_bytes())
+    fps = float(pose.body.fps)
+    index = WindowIndex.build(tiny_model, {"v": pose}, window_sec=0.4, stride_sec=0.2)
+    assert index.normalization == "window"
+    start, end = (round(t * fps) for t in (index.starts_sec[2], index.ends_sec[2]))
+    alone = tiny_model.embed_poses([Pose(pose.header, pose.body[start:end])])[0]
+    assert index.norms is not None
+    np.testing.assert_allclose(index.embeddings[2] * index.norms[2], alone, rtol=1e-4, atol=1e-5)
+    query = tiny_model.embed_features([centered_pose_clip(pose, (start + (end - start) // 2) / fps, 0.4)])[0]
+    np.testing.assert_allclose(query, alone, rtol=1e-4, atol=1e-5)
+
+    index.save(tmp_path / "i.npz")
+    assert WindowIndex.load(tmp_path / "i.npz").normalization == "window"
+    video = WindowIndex.build(tiny_model, {"w": pose}, window_sec=0.4, stride_sec=0.2, normalization="video")
+    assert np.abs(video.embeddings - index.embeddings).max() > 1e-3
+    with pytest.raises(ValueError, match="normalization"):
+        WindowIndex.concatenate([index, video])

@@ -57,7 +57,7 @@ Poses must be MediaPipe Holistic (`POSE_LANDMARKS`, `FACE_LANDMARKS`, both hands
 
 ### Search long videos for a sign
 
-`signclip.search.WindowIndex` embeds videos in overlapping windows (L2-normalized) and returns the best windows for a query embedding, one hit per window length in each video:
+`signclip.search.WindowIndex` embeds videos in overlapping windows, each normalized by its own shoulders like the training clips, and returns the best windows for a query embedding, one hit per window length in each video:
 
 ```python
 from signclip.search import Span, WindowIndex

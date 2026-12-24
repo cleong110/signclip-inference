@@ -1,6 +1,6 @@
 """Lightweight, fairseq-free inference for SignCLIP (Jiang et al., EMNLP 2024)."""
 
-from .api import LongPosePolicy, SignCLIP, format_prompt
+from .api import LongPosePolicy, SignCLIP, WindowNormalization, format_prompt
 from .config import SignCLIPConfig
 from .preprocessing import UnsupportedPoseError, pose_to_features
 
@@ -9,6 +9,7 @@ __all__ = [
     "SignCLIP",
     "SignCLIPConfig",
     "UnsupportedPoseError",
+    "WindowNormalization",
     "format_prompt",
     "pose_to_features",
 ]

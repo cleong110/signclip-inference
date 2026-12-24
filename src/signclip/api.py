@@ -17,10 +17,11 @@ from .config import CONFIG_NAME, WEIGHTS_NAME, SignCLIPConfig
 from .modeling import SignCLIPModel
 from .preprocessing import pose_to_features
 
-__all__ = ["LongPosePolicy", "SignCLIP", "format_prompt"]
+__all__ = ["LongPosePolicy", "SignCLIP", "WindowNormalization", "format_prompt"]
 
 FloatArray = npt.NDArray[np.float32]
 LongPosePolicy = Literal["error", "truncate"]
+WindowNormalization = Literal["window", "video"]
 
 
 def format_prompt(text: str, *, spoken: str = "en", signed: str = "ase") -> str:
@@ -166,6 +167,7 @@ class SignCLIP:
         *,
         window_frames: int,
         stride: int,
+        normalization: WindowNormalization = "window",
         batch_size: int = 32,
     ) -> tuple[FloatArray, npt.NDArray[np.int64]]:
         """Embed sliding windows over one long pose.
@@ -173,6 +175,16 @@ class SignCLIP:
         Windows start every ``stride`` frames, plus one final window ending on the last
         frame so the end of the video is always covered. A video shorter than one window
         gives a single window over the whole video.
+
+        Args:
+            pose: a MediaPipe Holistic pose, or features from :func:`pose_to_features`.
+            normalization: for a ``Pose`` only. ``"window"`` (default) cuts each window
+                out of the raw pose and preprocesses it on its own, so it is centered and
+                scaled by its own shoulders, like every clip SignCLIP was trained on and
+                like :meth:`embed_poses`. ``"video"`` preprocesses the whole video once
+                and slices the features: faster, but each window then depends on the
+                signer's average position over the entire video. Precomputed features are
+                sliced as given.
 
         Returns:
             ``(embeddings, spans)``: ``embeddings`` is ``(n_windows, 768)`` and ``spans`` is
@@ -182,15 +194,30 @@ class SignCLIP:
             raise ValueError(f"window_frames must be in 1..{self.max_frames}, got {window_frames}.")
         if stride < 1:
             raise ValueError(f"stride must be positive, got {stride}.")
-        features = pose_to_features(pose) if isinstance(pose, Pose) else np.asarray(pose, dtype=np.float32)
-        total = features.shape[0]
+        if normalization not in ("window", "video"):
+            raise ValueError(f"normalization must be 'window' or 'video', got {normalization!r}.")
+
+        features: FloatArray | None = None
+        if isinstance(pose, Pose):
+            total = int(pose.body.data.shape[0])
+            if normalization == "video":
+                features = pose_to_features(pose)
+        else:
+            features = np.asarray(pose, dtype=np.float32)
+            total = int(features.shape[0])
         if total == 0:
             raise ValueError("The pose has no frames.")
+
         starts = list(range(0, max(total - window_frames, 0) + 1, stride))
         if starts[-1] + window_frames < total:
             starts.append(total - window_frames)
         spans = np.array([(s, min(s + window_frames, total)) for s in starts], dtype=np.int64)
-        windows = [features[s:e] for s, e in spans]
+
+        if features is not None:
+            windows = [features[s:e] for s, e in spans]
+        else:
+            assert isinstance(pose, Pose)
+            windows = [pose_to_features(Pose(pose.header, pose.body[s:e])) for s, e in spans]
         return self.embed_features(windows, batch_size=batch_size), spans
 
     # ------------------------------------------------------------------- text
