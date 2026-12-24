@@ -79,3 +79,27 @@ def test_embed_texts_rejects_bare_string(tiny_model: SignCLIP) -> None:
 def test_normalize() -> None:
     out = SignCLIP.normalize(np.array([[3.0, 4.0], [0.0, 0.0]]))
     np.testing.assert_allclose(out, [[0.6, 0.8], [0.0, 0.0]])
+
+
+def _clip(pose: Pose, start: int, end: int) -> Pose:
+    return Pose(pose.header, pose.body[start:end])
+
+
+def test_windows_normalize_each_window_by_default(tiny_model: SignCLIP, house: Pose) -> None:
+    emb, spans = tiny_model.embed_windows(house, window_frames=16, stride=20)
+    expected = tiny_model.embed_poses([_clip(house, s, e) for s, e in spans])
+    np.testing.assert_allclose(emb, expected, atol=ATOL)
+
+
+def test_windows_video_normalization_slices_whole_video_features(tiny_model: SignCLIP, house: Pose) -> None:
+    emb, spans = tiny_model.embed_windows(house, window_frames=16, stride=20, normalization="video")
+    features = pose_to_features(house)
+    expected = tiny_model.embed_features([features[s:e] for s, e in spans])
+    np.testing.assert_allclose(emb, expected, atol=ATOL)
+    per_window, _ = tiny_model.embed_windows(house, window_frames=16, stride=20)
+    assert not np.allclose(emb, per_window, atol=1e-3)
+
+
+def test_windows_reject_unknown_normalization(tiny_model: SignCLIP, house: Pose) -> None:
+    with pytest.raises(ValueError, match="normalization"):
+        tiny_model.embed_windows(house, window_frames=16, stride=20, normalization="clip")  # type: ignore[arg-type]

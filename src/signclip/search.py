@@ -1,6 +1,7 @@
 """Search long videos for a sign: a sliding-window index over poses, queried by embedding.
 
-The index embeds every video in overlapping windows with :meth:`SignCLIP.embed_windows`
+The index embeds every video in overlapping windows with :meth:`SignCLIP.embed_windows`,
+each window normalized on its own as every training clip was (``normalization="window"``),
 and keeps the window embeddings L2-normalized, plus their original lengths. A search scores
 windows by cosine similarity by default, or by the plain dot product SignCLIP was trained
 with (``scoring="dot"``). Use ``"dot"`` for text queries: one dimension of every SignCLIP
@@ -30,10 +31,19 @@ import numpy as np
 import numpy.typing as npt
 from pose_format import Pose
 
-from .api import SignCLIP
+from .api import SignCLIP, WindowNormalization
 from .preprocessing import pose_to_features
 
-__all__ = ["DEFAULT_STRIDE_SEC", "DEFAULT_WINDOW_SEC", "Hit", "Scoring", "Span", "WindowIndex", "centered_clip"]
+__all__ = [
+    "DEFAULT_STRIDE_SEC",
+    "DEFAULT_WINDOW_SEC",
+    "Hit",
+    "Scoring",
+    "Span",
+    "WindowIndex",
+    "centered_clip",
+    "centered_pose_clip",
+]
 
 FloatArray = npt.NDArray[np.float32]
 Scoring = Literal["cosine", "dot"]
@@ -82,11 +92,24 @@ def centered_clip(features: npt.ArrayLike, fps: float, midpoint_sec: float, wind
     and index embeddings comparable.
     """
     arr = np.asarray(features, dtype=np.float32)
-    total = arr.shape[0]
+    start, end = _centered_frames(arr.shape[0], fps, midpoint_sec, window_sec)
+    return arr[start:end]
+
+
+def centered_pose_clip(pose: Pose, midpoint_sec: float, window_sec: float) -> FloatArray:
+    """Like :func:`centered_clip`, but cut from a raw pose and normalized on its own.
+
+    Use this for queries against an index built with ``normalization="window"``.
+    """
+    start, end = _centered_frames(int(pose.body.data.shape[0]), float(pose.body.fps), midpoint_sec, window_sec)
+    return pose_to_features(Pose(pose.header, pose.body[start:end]))
+
+
+def _centered_frames(total: int, fps: float, midpoint_sec: float, window_sec: float) -> tuple[int, int]:
     length = min(seconds_to_frames(window_sec, fps), total)
     start = round(midpoint_sec * fps) - length // 2
     start = min(max(start, 0), total - length)
-    return arr[start : start + length]
+    return start, start + length
 
 
 @dataclass
@@ -100,6 +123,7 @@ class WindowIndex:
     window_sec: float
     stride_sec: float
     norms: FloatArray | None = None  # (n_windows,), lengths before normalization; needed for scoring="dot"
+    normalization: WindowNormalization = "video"  # how poses were normalized before embedding
 
     def __post_init__(self) -> None:
         n = self.embeddings.shape[0]
@@ -119,23 +143,18 @@ class WindowIndex:
         *,
         window_sec: float = DEFAULT_WINDOW_SEC,
         stride_sec: float = DEFAULT_STRIDE_SEC,
+        normalization: WindowNormalization = "window",
         batch_size: int = 64,
     ) -> WindowIndex:
         """Embed each video's pose in windows of ``window_sec``, starting every ``stride_sec``.
 
         Window and stride are converted to frames at each pose's own frame rate.
+        ``normalization`` is as in :meth:`SignCLIP.embed_windows`. Cut query clips the same
+        way: :func:`centered_pose_clip` for ``"window"``, :func:`centered_clip` for ``"video"``.
         """
         items = poses.items() if isinstance(poses, Mapping) else poses
         parts = [
-            cls.from_features(
-                model,
-                video_id,
-                pose_to_features(pose),
-                float(pose.body.fps),
-                window_sec=window_sec,
-                stride_sec=stride_sec,
-                batch_size=batch_size,
-            )
+            cls._embed(model, video_id, pose, float(pose.body.fps), window_sec, stride_sec, normalization, batch_size)
             for video_id, pose in items
         ]
         return cls.concatenate(parts)
@@ -152,13 +171,33 @@ class WindowIndex:
         stride_sec: float = DEFAULT_STRIDE_SEC,
         batch_size: int = 64,
     ) -> WindowIndex:
-        """Index one video from preprocessed ``(frames, features)`` (see :func:`pose_to_features`)."""
+        """Index one video from preprocessed ``(frames, features)`` (see :func:`pose_to_features`).
+
+        Windows are sliced from the features as given, which is ``normalization="video"``.
+        """
+        return cls._embed(
+            model, video_id, np.asarray(features, dtype=np.float32), fps, window_sec, stride_sec, "video", batch_size
+        )
+
+    @classmethod
+    def _embed(
+        cls,
+        model: SignCLIP,
+        video_id: str,
+        pose: Pose | FloatArray,
+        fps: float,
+        window_sec: float,
+        stride_sec: float,
+        normalization: WindowNormalization,
+        batch_size: int,
+    ) -> WindowIndex:
         if fps <= 0:
             raise ValueError(f"fps must be positive, got {fps}.")
         emb, spans = model.embed_windows(
-            features,
+            pose,
             window_frames=seconds_to_frames(window_sec, fps),
             stride=seconds_to_frames(stride_sec, fps),
+            normalization=normalization,
             batch_size=batch_size,
         )
         return cls(
@@ -169,15 +208,16 @@ class WindowIndex:
             window_sec=window_sec,
             stride_sec=stride_sec,
             norms=np.linalg.norm(emb, axis=1),
+            normalization=normalization,
         )
 
     @classmethod
     def concatenate(cls, parts: Sequence[WindowIndex]) -> WindowIndex:
         if not parts:
             raise ValueError("Nothing to concatenate.")
-        settings = {(p.window_sec, p.stride_sec) for p in parts}
+        settings = {(p.window_sec, p.stride_sec, p.normalization) for p in parts}
         if len(settings) > 1:
-            raise ValueError(f"Indexes were built with different window/stride settings: {sorted(settings)}.")
+            raise ValueError(f"Indexes were built with different window/stride/normalization: {sorted(settings)}.")
         norms = [p.norms for p in parts if p.norms is not None]
         if norms and len(norms) != len(parts):
             raise ValueError("Some indexes have norms and some do not; rebuild the older ones.")
@@ -189,6 +229,7 @@ class WindowIndex:
             window_sec=parts[0].window_sec,
             stride_sec=parts[0].stride_sec,
             norms=np.concatenate(norms) if norms else None,
+            normalization=parts[0].normalization,
         )
 
     # ------------------------------------------------------------------ search
@@ -254,6 +295,7 @@ class WindowIndex:
             ends_sec=self.ends_sec,
             settings=np.array([self.window_sec, self.stride_sec]),
             norms=np.empty(0, dtype=np.float32) if self.norms is None else self.norms,  # empty = no norms
+            normalization=np.array(self.normalization),
         )
 
     @classmethod
@@ -269,4 +311,8 @@ class WindowIndex:
                 window_sec=window_sec,
                 stride_sec=stride_sec,
                 norms=data["norms"].astype(np.float32) if has_norms else None,
+                # Indexes saved before this was recorded were all built from whole-video features.
+                normalization="window"
+                if "normalization" in data and str(data["normalization"]) == "window"
+                else "video",
             )

@@ -5,7 +5,7 @@ The benchmark (queries, graded qrels, evaluator) lives in the sign-bibles-datase
 
 1. index every ``*.pose-mediapipe.pose`` in ``--poses`` in sliding windows (cached in ``--index``);
 2. embed each query: ``example`` queries as the window-length clip centred on the annotated
-   sign, cut from the same preprocessed video; ``gloss`` queries as SignCLIP text prompts
+   sign, normalized on its own like the index windows; ``gloss`` queries as SignCLIP text prompts
    (``<en> <ase> duck`` for ASL Citizen gloss ``DUCK1``);
 3. rank windows by cosine similarity (``example``) or raw dot product (``gloss``), one hit per
    ``--min-gap-sec``, skipping the query's own location, and write the top ``--depth`` hits per query.
@@ -26,8 +26,8 @@ from pathlib import Path
 import numpy as np
 from pose_format import Pose
 
-from signclip import SignCLIP, format_prompt, pose_to_features
-from signclip.search import DEFAULT_STRIDE_SEC, DEFAULT_WINDOW_SEC, Span, WindowIndex, centered_clip
+from signclip import SignCLIP, format_prompt
+from signclip.search import DEFAULT_STRIDE_SEC, DEFAULT_WINDOW_SEC, Span, WindowIndex, centered_pose_clip
 
 logger = logging.getLogger("osb_sign_search")
 
@@ -54,6 +54,8 @@ def build_or_load_index(
         missing = set(paths) - set(np.unique(index.video_ids))
         if missing:
             raise SystemExit(f"{cache} lacks {len(missing)} of the videos in --poses; delete it to rebuild")
+        if index.normalization != "window":
+            raise SystemExit(f"{cache} was built with whole-video normalization; delete it to rebuild")
         if index.norms is None:
             raise SystemExit(f"{cache} was built by an older version without window norms; delete it to rebuild")
         return index
@@ -79,11 +81,10 @@ def embed_example_queries(
         if video_id not in paths:
             raise SystemExit(f"No pose for query video {video_id}")
         pose = Pose.read(paths[video_id].read_bytes())
-        features, fps = pose_to_features(pose), float(pose.body.fps)
         clips = []
         for i in positions:
             mid = (float(rows[i]["start_sec"]) + float(rows[i]["end_sec"])) / 2
-            clips.append(centered_clip(features, fps, mid, window))
+            clips.append(centered_pose_clip(pose, mid, window))
         out[positions] = model.embed_features(clips, batch_size=64)
     return out
 
