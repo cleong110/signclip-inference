@@ -57,6 +57,35 @@ def test_save_load_round_trip(tmp_path: Path) -> None:
     assert (loaded.window_sec, loaded.stride_sec) == (0.3, 0.1)
 
 
+def test_dot_scoring_uses_window_lengths(tmp_path: Path) -> None:
+    index = toy_index({"a": [0.9, 0.5]})
+    with pytest.raises(ValueError, match="no norms"):
+        index.search(QUERY, scoring="dot")
+    index.norms = np.array([1.0, 3.0], dtype=np.float32)
+    index.save(tmp_path / "i.npz")
+    index = WindowIndex.load(tmp_path / "i.npz")
+    np.testing.assert_allclose(index.scores(QUERY, scoring="dot"), [1.8, 3.0], rtol=1e-6)
+    assert index.search(QUERY, k=1)[0].start_sec == 0.0
+    assert index.search(QUERY, k=1, scoring="dot")[0].start_sec == pytest.approx(0.1)
+    with pytest.raises(ValueError, match="scoring must be"):
+        index.scores(QUERY, scoring="l2")  # type: ignore[arg-type]
+
+
+def test_dot_scores_match_raw_embeddings(tiny_model: SignCLIP) -> None:
+    feats = np.random.default_rng(1).normal(size=(30, 609)).astype(np.float32)
+    index = WindowIndex.from_features(tiny_model, "v", feats, fps=10.0, window_sec=1.0, stride_sec=0.5)
+    raw, _ = tiny_model.embed_windows(feats, window_frames=10, stride=5)
+    both = WindowIndex.concatenate([index, index])
+    np.testing.assert_allclose(both.scores(raw[0], scoring="dot"), np.tile(raw @ raw[0], 2), rtol=1e-4, atol=1e-5)
+
+
+def test_concatenate_rejects_mixed_norms() -> None:
+    with_norms = toy_index({"a": [0.1]})
+    with_norms.norms = np.ones(1, dtype=np.float32)
+    with pytest.raises(ValueError, match="have norms"):
+        WindowIndex.concatenate([with_norms, toy_index({"b": [0.1]})])
+
+
 def test_concatenate_rejects_mixed_settings() -> None:
     with pytest.raises(ValueError, match="different window"):
         WindowIndex.concatenate([toy_index({"a": [0.1]}), toy_index({"b": [0.1]}, window=0.5)])

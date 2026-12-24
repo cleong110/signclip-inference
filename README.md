@@ -65,7 +65,10 @@ from signclip.search import Span, WindowIndex
 index = WindowIndex.build(model, {"video-a": pose_a, "video-b": pose_b}, window_sec=0.65, stride_sec=0.1)
 index.save("index.npz")
 hits = index.search(query_embedding, k=10, exclude=[Span("video-a", 12.0, 12.5)])  # skip the query's own spot
+text_hits = index.search(text_emb[0], k=10, scoring="dot")  # text queries: use the raw dot product
 ```
+
+Search text queries with `scoring="dot"`. One dimension of every SignCLIP embedding (557) is large and nearly constant, so text-to-pose cosine mostly ranks windows by embedding length. Pose queries score about the same either way and default to cosine.
 
 `examples/osb_sign_search.py` runs this over Open Sign Bibles ASL videos for the sign-search benchmark in `sign-bibles-dataset` (`tasks/sign2video/sign_search`).
 
