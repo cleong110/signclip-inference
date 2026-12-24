@@ -246,7 +246,6 @@ class WindowIndex:
 
     def save(self, path: str | Path) -> None:
         """Write the index to one ``.npz`` file."""
-        optional = {} if self.norms is None else {"norms": self.norms}
         np.savez(
             path,
             embeddings=self.embeddings,
@@ -254,13 +253,14 @@ class WindowIndex:
             starts_sec=self.starts_sec,
             ends_sec=self.ends_sec,
             settings=np.array([self.window_sec, self.stride_sec]),
-            **optional,
+            norms=np.empty(0, dtype=np.float32) if self.norms is None else self.norms,  # empty = no norms
         )
 
     @classmethod
     def load(cls, path: str | Path) -> WindowIndex:
         with np.load(path, allow_pickle=False) as data:
             window_sec, stride_sec = (float(x) for x in data["settings"])
+            has_norms = "norms" in data and len(data["norms"]) > 0
             return cls(
                 embeddings=data["embeddings"].astype(np.float32),
                 video_ids=data["video_ids"],
@@ -268,5 +268,5 @@ class WindowIndex:
                 ends_sec=data["ends_sec"],
                 window_sec=window_sec,
                 stride_sec=stride_sec,
-                norms=data["norms"].astype(np.float32) if "norms" in data else None,
+                norms=data["norms"].astype(np.float32) if has_norms else None,
             )
