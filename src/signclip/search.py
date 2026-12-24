@@ -1,15 +1,22 @@
 """Search long videos for a sign: a sliding-window index over poses, queried by embedding.
 
 The index embeds every video in overlapping windows with :meth:`SignCLIP.embed_windows`
-and keeps the window embeddings L2-normalized, so a search scores windows by cosine
-similarity. Neighbouring windows score alike, so :meth:`WindowIndex.search` keeps only the
-best window within ``min_gap_sec`` of any better hit in the same video (non-maximum
-suppression) and returns one hit per sign occurrence instead of a run of near-duplicates.
+and keeps the window embeddings L2-normalized, plus their original lengths. A search scores
+windows by cosine similarity by default, or by the plain dot product SignCLIP was trained
+with (``scoring="dot"``). Use ``"dot"`` for text queries: one dimension of every SignCLIP
+embedding is large and nearly constant, so text-to-pose cosine mostly ranks windows by their
+length. For pose queries the two score about the same.
+
+Neighbouring windows score alike, so :meth:`WindowIndex.search` keeps only the best window
+within ``min_gap_sec`` of any better hit in the same video (non-maximum suppression) and
+returns one hit per sign occurrence instead of a run of near-duplicates.
 
 Example:
     >>> index = WindowIndex.build(model, {"video-a": pose_a, "video-b": pose_b})
     >>> query = model.embed_features([index_clip])[0]
     >>> hits = index.search(query, k=10)
+    >>> text = model.embed_texts([format_prompt("house")])[0]
+    >>> hits = index.search(text, k=10, scoring="dot")
 """
 
 from __future__ import annotations
@@ -17,6 +24,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -25,9 +33,10 @@ from pose_format import Pose
 from .api import SignCLIP
 from .preprocessing import pose_to_features
 
-__all__ = ["DEFAULT_STRIDE_SEC", "DEFAULT_WINDOW_SEC", "Hit", "Span", "WindowIndex", "centered_clip"]
+__all__ = ["DEFAULT_STRIDE_SEC", "DEFAULT_WINDOW_SEC", "Hit", "Scoring", "Span", "WindowIndex", "centered_clip"]
 
 FloatArray = npt.NDArray[np.float32]
+Scoring = Literal["cosine", "dot"]
 
 DEFAULT_WINDOW_SEC = 0.65
 """Window length. SignCLIP was trained on isolated signs, mostly well under a second long."""
@@ -48,7 +57,7 @@ class Span:
 
 @dataclass(frozen=True)
 class Hit:
-    """One search result: a window, its cosine similarity to the query, and its rank (0 = best)."""
+    """One search result: a window, its score against the query, and its rank (0 = best)."""
 
     rank: int
     video_id: str
@@ -90,11 +99,14 @@ class WindowIndex:
     ends_sec: npt.NDArray[np.float64]  # (n_windows,)
     window_sec: float
     stride_sec: float
+    norms: FloatArray | None = None  # (n_windows,), lengths before normalization; needed for scoring="dot"
 
     def __post_init__(self) -> None:
         n = self.embeddings.shape[0]
         if not (len(self.video_ids) == len(self.starts_sec) == len(self.ends_sec) == n):
             raise ValueError("embeddings, video_ids, starts_sec and ends_sec must have the same length.")
+        if self.norms is not None and self.norms.shape != (n,):
+            raise ValueError(f"norms must have shape ({n},), got {self.norms.shape}.")
 
     def __len__(self) -> int:
         return int(self.embeddings.shape[0])
@@ -156,6 +168,7 @@ class WindowIndex:
             ends_sec=spans[:, 1] / fps,
             window_sec=window_sec,
             stride_sec=stride_sec,
+            norms=np.linalg.norm(emb, axis=1),
         )
 
     @classmethod
@@ -165,6 +178,9 @@ class WindowIndex:
         settings = {(p.window_sec, p.stride_sec) for p in parts}
         if len(settings) > 1:
             raise ValueError(f"Indexes were built with different window/stride settings: {sorted(settings)}.")
+        norms = [p.norms for p in parts if p.norms is not None]
+        if norms and len(norms) != len(parts):
+            raise ValueError("Some indexes have norms and some do not; rebuild the older ones.")
         return cls(
             embeddings=np.concatenate([p.embeddings for p in parts]),
             video_ids=np.concatenate([p.video_ids for p in parts]),
@@ -172,15 +188,23 @@ class WindowIndex:
             ends_sec=np.concatenate([p.ends_sec for p in parts]),
             window_sec=parts[0].window_sec,
             stride_sec=parts[0].stride_sec,
+            norms=np.concatenate(norms) if norms else None,
         )
 
     # ------------------------------------------------------------------ search
 
-    def scores(self, query: npt.ArrayLike) -> FloatArray:
-        """Cosine similarity of every window to one query embedding."""
-        q = SignCLIP.normalize(np.asarray(query, dtype=np.float32).reshape(1, -1))[0]
-        scores: FloatArray = self.embeddings @ q
-        return scores
+    def scores(self, query: npt.ArrayLike, *, scoring: Scoring = "cosine") -> FloatArray:
+        """Cosine similarity or dot product of every window with one query embedding (not L2-normalized)."""
+        if scoring not in ("cosine", "dot"):
+            raise ValueError(f"scoring must be 'cosine' or 'dot', got {scoring!r}.")
+        q = np.asarray(query, dtype=np.float32).reshape(1, -1)
+        if scoring == "cosine":
+            cosine: FloatArray = self.embeddings @ SignCLIP.normalize(q)[0]
+            return cosine
+        if self.norms is None:
+            raise ValueError("This index has no norms (saved by an older version); rebuild it to use scoring='dot'.")
+        dot: FloatArray = (self.embeddings @ q[0]) * self.norms
+        return dot
 
     def search(
         self,
@@ -189,16 +213,18 @@ class WindowIndex:
         k: int = 10,
         min_gap_sec: float | None = None,
         exclude: Sequence[Span] = (),
+        scoring: Scoring = "cosine",
     ) -> list[Hit]:
         """The ``k`` best windows, at most one within ``min_gap_sec`` (default: one window length) per video.
 
         Windows overlapping any ``exclude`` span are skipped, e.g. the query's own location
-        when the query was cut from an indexed video.
+        when the query was cut from an indexed video. Use ``scoring="dot"`` for text queries
+        (see the module docstring).
         """
         if k < 1:
             raise ValueError(f"k must be positive, got {k}.")
         gap = self.window_sec if min_gap_sec is None else min_gap_sec
-        scores = self.scores(query)
+        scores = self.scores(query, scoring=scoring)
         mids = (self.starts_sec + self.ends_sec) / 2
         kept: dict[str, list[float]] = {}
         hits: list[Hit] = []
@@ -220,6 +246,7 @@ class WindowIndex:
 
     def save(self, path: str | Path) -> None:
         """Write the index to one ``.npz`` file."""
+        optional = {} if self.norms is None else {"norms": self.norms}
         np.savez(
             path,
             embeddings=self.embeddings,
@@ -227,6 +254,7 @@ class WindowIndex:
             starts_sec=self.starts_sec,
             ends_sec=self.ends_sec,
             settings=np.array([self.window_sec, self.stride_sec]),
+            **optional,
         )
 
     @classmethod
@@ -240,4 +268,5 @@ class WindowIndex:
                 ends_sec=data["ends_sec"],
                 window_sec=window_sec,
                 stride_sec=stride_sec,
+                norms=data["norms"].astype(np.float32) if "norms" in data else None,
             )

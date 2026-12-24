@@ -7,8 +7,8 @@ The benchmark (queries, graded qrels, evaluator) lives in the sign-bibles-datase
 2. embed each query: ``example`` queries as the window-length clip centred on the annotated
    sign, cut from the same preprocessed video; ``gloss`` queries as SignCLIP text prompts
    (``<en> <ase> duck`` for ASL Citizen gloss ``DUCK1``);
-3. rank windows by cosine similarity, one hit per ``--min-gap-sec``, skipping the query's own
-   location, and write the top ``--depth`` hits per query.
+3. rank windows by cosine similarity (``example``) or raw dot product (``gloss``), one hit per
+   ``--min-gap-sec``, skipping the query's own location, and write the top ``--depth`` hits per query.
 
 Usage:
     python examples/osb_sign_search.py MODEL_DIR --poses osb/ --queries bench/queries.csv \
@@ -54,6 +54,8 @@ def build_or_load_index(
         missing = set(paths) - set(np.unique(index.video_ids))
         if missing:
             raise SystemExit(f"{cache} lacks {len(missing)} of the videos in --poses; delete it to rebuild")
+        if index.norms is None:
+            raise SystemExit(f"{cache} was built by an older version without window norms; delete it to rebuild")
         return index
     parts = []
     for video_id, path in paths.items():
@@ -132,7 +134,11 @@ def main() -> None:
             if q["task"] == "example":
                 exclude = [Span(q["video_id"], float(q["start_sec"]), float(q["end_sec"]))]
             for h in index.search(
-                embeddings[q["query_id"]], k=args.depth, min_gap_sec=args.min_gap_sec, exclude=exclude
+                embeddings[q["query_id"]],
+                k=args.depth,
+                min_gap_sec=args.min_gap_sec,
+                exclude=exclude,
+                scoring="dot" if q["task"] == "gloss" else "cosine",
             ):
                 writer.writerow(
                     [q["query_id"], h.rank, h.video_id, f"{h.start_sec:.3f}", f"{h.end_sec:.3f}", f"{h.score:.5f}"]
